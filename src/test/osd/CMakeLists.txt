@@ -342,3 +342,15 @@ add_executable(unittest_io_sequence
   )
 add_ceph_unittest(unittest_io_sequence)
 target_link_libraries(unittest_io_sequence object_io_exerciser global)
+
+# ceph_test_pool_migration_client_ops
+# Standalone client (its own main, not a gtest) that drives the Objecter the
+# way the pool migration source PG does, to confirm the OSD-only restriction on
+# migration internal ops. Needs librados for benign setup and osdc for the raw
+# Objecter path. Not registered as a ctest; run by hand against a vstart cluster.
+add_executable(ceph_test_pool_migration_client_ops
+  ceph_test_pool_migration_client_ops.cc
+  )
+target_link_libraries(ceph_test_pool_migration_client_ops
+  librados osdc global ${BLKID_LIBRARIES} ${CMAKE_DL_LIBS})
+install(TARGETS ceph_test_pool_migration_client_ops DESTINATION bin)
