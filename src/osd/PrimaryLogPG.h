@@ -1240,6 +1240,14 @@ protected:
   bool new_pool_migration_interval_in_flight;
   /// read lock held by osd_debug_pool_migration_hold_source_delete
   std::shared_ptr<ObcLockManager> pool_migration_debug_hold;
+  /// manifest objects whose data the migration is reading back in before
+  /// copying them as plain objects; each holds a recovery op
+  std::set<hobject_t> pool_migration_promotes;
+  /// the cluster log was told this interval that manifest objects are being
+  /// copied as plain objects
+  bool pool_migration_flatten_logged = false;
+  /// a timer will queue recovery again
+  bool pool_migration_retry_scheduled = false;
 
   /// Reason for quiescing pool migration operations
   enum class PoolMigrationQuiesceReason {
@@ -1286,6 +1294,10 @@ protected:
   std::optional<hobject_t> consider_updating_migration_watermark(
     std::set<hobject_t> &deleted, const eversion_t &version) override;
   void move_pool_migration_watermark_past_deleted();
+  bool pool_migration_flatten_manifest(ObjectContextRef obc, unsigned *ops);
+  void pool_migration_promote_finished(const hobject_t& soid, int r,
+                                       epoch_t last_peering_reset);
+  void pool_migration_retry_soon();
 
   int prep_object_replica_pushes(const hobject_t& soid, eversion_t v,
 				 PGBackend::RecoveryHandle *h,
@@ -1401,7 +1413,8 @@ protected:
     const hobject_t& missing_object, ///< oid (if !obc)
     const object_locator_t& oloc,    ///< locator for obc|oid
     OpRequestRef op,                 ///< [optional] client op
-    ObjectContextRef *promote_obc = nullptr ///< [optional] new obc for object
+    ObjectContextRef *promote_obc = nullptr, ///< [optional] new obc for object
+    bool for_pool_migration = false  ///< tell the migration when it finishes
     );
 
   int prepare_transaction(OpContext *ctx);

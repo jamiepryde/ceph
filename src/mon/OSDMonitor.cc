@@ -16591,6 +16591,38 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
       migrating_to = src->is_migration_target();
 
       if (!migrating_to) {
+        // Chunked and redirect objects elsewhere refer to the objects of a
+        // pool by its pool ID. A pool that is another pool's dedup tier
+        // holds such chunks.
+        for (const auto& [id, p] : osdmap.get_pools()) {
+          if (id != pool_id && p.get_dedup_tier() == pool_id &&
+              !pending_inc.old_pools.count(id)) {
+            ss << "Cannot migrate pool '" << poolstr << "': it is the dedup "
+               << "tier of pool '" << osdmap.get_pool_name(id) << "'";
+            err = -EOPNOTSUPP;
+            goto reply_no_propose;
+          }
+        }
+        // A migration copies objects with a manifest (chunked or redirect
+        // objects) as plain objects, reading their data back in, so they
+        // lose what deduplication or tiering saved. The OSDs do that for
+        // any they find; refuse up front when the pool's stats already show
+        // some, unless asked to.
+        const pool_stat_t *pstat = mon.mgrstatmon()->get_pool_stat(pool_id);
+        if (pstat && pstat->stats.sum.num_objects_manifest > 0 &&
+            !cmd_getval_or<bool>(cmdmap, "flatten_manifests", false)) {
+          ss << "Cannot migrate pool '" << poolstr << "': it has "
+             << pstat->stats.sum.num_objects_manifest << " object(s) with a "
+             << "manifest (chunked or redirect objects). The migration copies "
+             << "them as plain objects with all of their data, which can need "
+             << "much more space. Add --flatten-manifests to migrate the pool "
+             << "anyway";
+          err = -EOPNOTSUPP;
+          goto reply_no_propose;
+        }
+      }
+
+      if (!migrating_to) {
         int ret = _prepare_rename_pool(pool_id, old_pool_name);
         if (ret < 0) {
           ss << "failed to rename pool '" << poolstr << "' to '" << old_pool_name << "': " << cpp_strerror(ret);

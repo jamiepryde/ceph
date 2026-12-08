@@ -313,7 +313,16 @@ def task(ctx, config):
         args.extend(['--localize-reads'])
     if config.get('max_attr_len', None):
         args.extend(['--max-attr-len', str(config.get('max_attr_len'))])
-    if config.get('migrate_pool', False):
+    migrate_pool = config.get('migrate_pool', False)
+    if migrate_pool and (config.get('set_redirect', False) or
+                         config.get('set_chunk', False) or
+                         config.get('enable_dedup', False)):
+        # the OSDs refuse set-chunk, set-redirect, tier-flush and tier-evict
+        # on a pool that is being migrated, which the workload does not
+        # expect
+        log.info('not migrating the pool: the workload makes manifest objects')
+        migrate_pool = False
+    if migrate_pool:
         args.extend(['--migrate-pool'])
     if config.get('migration_enable_ec_optimizations', False):
         args.extend(['--migration-enable-ec-optimizations'])
@@ -412,7 +421,7 @@ def task(ctx, config):
                     crush_name, crush_prof,
                     num_zones=config.get('num_zones', None),
                     erasure_code_profile_name=profile_name)
-            if config.get('migrate_pool', False):
+            if migrate_pool:
                 # Pool migration needs vampire clients. By now the read
                 # balancer (reef), an msr EC profile (squid) or the suite's
                 # initial setting may have left it lower. Release names

@@ -500,6 +500,25 @@ Pool migration is experimental. Before it can be used:
   because only Vampire and later clients can follow objects as they move to
   the new pool.
 
+Pool migration does not keep manifests, which deduplication (chunked objects)
+and redirects create. It copies an object with a manifest as a plain object:
+it reads the object's data back in from its chunks or its redirect target,
+copies the object to the new pool, and drops the old object's references to
+the chunks or the redirect target. The new pool then holds all of the
+object's data, which can need much more space than the deduplicated object
+did. ``ceph osd pool migrate`` refuses a pool whose statistics show objects
+with a manifest unless the ``--flatten-manifests`` option is given. While a
+pool is being migrated, the OSDs refuse the operations that make manifests or
+move data out to chunks (set-chunk, set-redirect, tier-flush and tier-evict)
+on the pool and on its new pool, with ``EOPNOTSUPP``. A pool that is the dedup
+tier of another pool cannot be migrated.
+
+A placement group stops its migration with an error, and reports
+``migration_error``, if it cannot read the data of an object with a manifest
+back in, for example because a chunk is missing, or if it reaches a snapshot
+clone of a redirect object, which pool migration cannot copy. The placement
+group tries the migration again the next time it peers.
+
 The renamed source pool is kept after the migration finishes, with its
 placement group count fixed, so that clients that still refer to it by its
 original pool ID are directed to the new pool. While it exists, clients must

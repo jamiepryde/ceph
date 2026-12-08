@@ -4510,11 +4510,15 @@ class PromoteCallback: public PrimaryLogPG::CopyCallback {
   ObjectContextRef obc;
   PrimaryLogPG *pg;
   utime_t start;
+  /// set when the pool migration started this promote
+  std::optional<epoch_t> pool_migration_lpr;
 public:
-  PromoteCallback(ObjectContextRef obc_, PrimaryLogPG *pg_)
+  PromoteCallback(ObjectContextRef obc_, PrimaryLogPG *pg_,
+                  std::optional<epoch_t> pool_migration_lpr = std::nullopt)
     : obc(obc_),
       pg(pg_),
-      start(ceph_clock_now()) {}
+      start(ceph_clock_now()),
+      pool_migration_lpr(pool_migration_lpr) {}
 
   void finish(PrimaryLogPG::CopyCallbackResults results) override {
     PrimaryLogPG::CopyResults *results_data = results.get<1>();
@@ -4525,6 +4529,10 @@ public:
       pg->finish_promote(r, results_data, obc);
     }
     pg->osd->logger->tinc(l_osd_tier_promote_lat, ceph_clock_now() - start);
+    if (pool_migration_lpr) {
+      pg->pool_migration_promote_finished(obc->obs.oi.soid, r,
+                                          *pool_migration_lpr);
+    }
   }
 };
 
@@ -4591,7 +4599,8 @@ void PrimaryLogPG::promote_object(ObjectContextRef obc,
 				  const hobject_t& missing_oid,
 				  const object_locator_t& oloc,
 				  OpRequestRef op,
-				  ObjectContextRef *promote_obc)
+				  ObjectContextRef *promote_obc,
+				  bool for_pool_migration)
 {
   hobject_t hoid = obc ? obc->obs.oi.soid : missing_oid;
   ceph_assert(hoid != hobject_t());
@@ -4632,20 +4641,24 @@ void PrimaryLogPG::promote_object(ObjectContextRef obc,
   CopyCallback *cb;
   object_locator_t my_oloc;
   hobject_t src_hoid;
+  std::optional<epoch_t> pool_migration_lpr;
+  if (for_pool_migration) {
+    pool_migration_lpr = get_last_peering_reset();
+  }
   if (!obc->obs.oi.has_manifest()) {
     my_oloc = oloc;
     my_oloc.pool = pool.info.tier_of;
     src_hoid = obc->obs.oi.soid;
-    cb = new PromoteCallback(obc, this);
+    cb = new PromoteCallback(obc, this, pool_migration_lpr);
   } else {
     if (obc->obs.oi.manifest.is_chunked()) {
       src_hoid = obc->obs.oi.soid;
-      cb = new PromoteCallback(obc, this);
+      cb = new PromoteCallback(obc, this, pool_migration_lpr);
     } else if (obc->obs.oi.manifest.is_redirect()) {
       object_locator_t src_oloc(obc->obs.oi.manifest.redirect_target);
       my_oloc = src_oloc;
       src_hoid = obc->obs.oi.manifest.redirect_target;
-      cb = new PromoteCallback(obc, this);
+      cb = new PromoteCallback(obc, this, pool_migration_lpr);
     } else {
       ceph_abort_msg("unrecognized manifest type");
     }
@@ -7766,6 +7779,12 @@ int PrimaryLogPG::do_osd_ops(OpContext *ctx, vector<OSDOp>& ops)
 	  result = -EINVAL;
 	  break;
 	}
+	if (pool.info.is_migrating()) {
+	  // pool migration copies objects with a manifest as plain objects
+	  // (pool_migration_flatten_manifest()); don't make more of them
+	  result = -EOPNOTSUPP;
+	  break;
+	}
 	if (!obs.exists) {
 	  result = -ENOENT;
 	  break;
@@ -7881,6 +7900,12 @@ int PrimaryLogPG::do_osd_ops(OpContext *ctx, vector<OSDOp>& ops)
       {
 	if (pool.info.is_tier()) {
 	  result = -EINVAL;
+	  break;
+	}
+	if (pool.info.is_migrating()) {
+	  // pool migration copies objects with a manifest as plain objects
+	  // (pool_migration_flatten_manifest()); don't make more of them
+	  result = -EOPNOTSUPP;
 	  break;
 	}
 	if (!obs.exists) {
@@ -8063,6 +8088,12 @@ int PrimaryLogPG::do_osd_ops(OpContext *ctx, vector<OSDOp>& ops)
 	  result = -EINVAL;
 	  break;
 	}
+	if (pool.info.is_migrating()) {
+	  // pool migration copies objects with a manifest as plain objects
+	  // (pool_migration_flatten_manifest()); don't make more of them
+	  result = -EOPNOTSUPP;
+	  break;
+	}
 	if (!obs.exists) {
 	  result = -ENOENT;
 	  break;
@@ -8089,6 +8120,12 @@ int PrimaryLogPG::do_osd_ops(OpContext *ctx, vector<OSDOp>& ops)
       {
 	if (pool.info.is_tier()) {
 	  result = -EINVAL;
+	  break;
+	}
+	if (pool.info.is_migrating()) {
+	  // pool migration copies objects with a manifest as plain objects
+	  // (pool_migration_flatten_manifest()); don't make more of them
+	  result = -EOPNOTSUPP;
 	  break;
 	}
 	if (!obs.exists) {
@@ -10260,6 +10297,12 @@ void PrimaryLogPG::_copy_some(ObjectContextRef obc, CopyOpRef cop)
     flags |= CEPH_OSD_FLAG_MAP_SNAP_CLONE;
   if (cop->flags & CEPH_OSD_COPY_FROM_FLAG_RWORDERED)
     flags |= CEPH_OSD_FLAG_RWORDERED;
+  if (cop->flags & CEPH_OSD_COPY_FROM_FLAG_POOL_MIGRATION) {
+    // The source has read the data of a manifest object back in before
+    // migrating it (pool_migration_flatten_manifest()); copy that data and
+    // leave the manifest behind
+    flags |= CEPH_OSD_FLAG_IGNORE_REDIRECT;
+  }
 
   C_GatherBuilder gather(cct);
 
@@ -14147,6 +14190,107 @@ void PrimaryLogPG::move_pool_migration_watermark_past_deleted()
   last_pool_migration_started = next;
 }
 
+// Pool migration does not copy manifests. It reads the data of an object
+// with a manifest back in, from its chunks or its redirect target, and copies
+// the object as a plain object: the target's copy-get ignores the manifest.
+// The source delete then drops the object's references to its chunks or
+// redirect target. Returns true when the copy can go ahead. Otherwise the
+// object is being promoted, or is busy and recovery is queued again soon, or
+// the migration has stopped.
+bool PrimaryLogPG::pool_migration_flatten_manifest(ObjectContextRef obc,
+                                                   unsigned *ops)
+{
+  const hobject_t& soid = obc->obs.oi.soid;
+  const object_manifest_t& manifest = obc->obs.oi.manifest;
+  if (pool_migration_promotes.contains(soid)) {
+    dout(20) << __func__ << " waiting for the promote of " << soid << dendl;
+    return false;
+  }
+  if (manifest.is_redirect() && soid.is_snap()) {
+    // A promote of a clone takes the cache tier's clone path, which drops
+    // the clone from the snapset when its source is gone
+    osd->clog->error() << "pg " << info.pgid << " pool migration stopped: "
+                       << soid << " is a clone of a redirect object, which"
+                       << " pool migration cannot copy";
+    handle_pool_migration_copy_failure(soid, -EOPNOTSUPP, false);
+    return false;
+  }
+  if (!pool_migration_flatten_logged) {
+    pool_migration_flatten_logged = true;
+    osd->clog->warn() << "pg " << info.pgid << " pool migration: copying"
+                      << " objects with a manifest as plain objects, "
+                      << soid << " first; their data is read back in from"
+                      << " their chunks or redirect targets";
+  }
+  if (manifest.is_chunked() &&
+      std::ranges::none_of(manifest.chunk_map, [](const auto& c) {
+        return c.second.is_missing();
+      })) {
+    dout(20) << __func__ << " " << soid << " has its chunks' data" << dendl;
+    return true;
+  }
+  if (obc->is_blocked() || m_scrubber->write_blocked_by_scrub(soid)) {
+    // a client's promote or flush, or a scrub, has the object
+    dout(20) << __func__ << " " << soid << " is busy, retrying" << dendl;
+    pool_migration_retry_soon();
+    return false;
+  }
+  dout(10) << __func__ << " promoting " << soid << " " << manifest << dendl;
+  start_recovery_op(soid);
+  pool_migration_promotes.insert(soid);
+  ++*ops;
+  promote_object(obc, soid, object_locator_t(soid), OpRequestRef(), nullptr,
+                 true);
+  return false;
+}
+
+void PrimaryLogPG::pool_migration_promote_finished(const hobject_t& soid,
+                                                   int r,
+                                                   epoch_t last_peering_reset)
+{
+  if (last_peering_reset != get_last_peering_reset() ||
+      !pool_migration_promotes.erase(soid)) {
+    // the interval changed, and clear_recovery_state() released the
+    // recovery op
+    return;
+  }
+  dout(10) << __func__ << " " << soid << " r=" << r << dendl;
+  if (r == -ECANCELED || r == -EAGAIN) {
+    finish_recovery_op(soid, true);
+    pool_migration_retry_soon();
+    return;
+  }
+  finish_recovery_op(soid);
+  if (r < 0 && state_test(PG_STATE_MIGRATING)) {
+    osd->clog->error() << "pg " << info.pgid << " pool migration stopped:"
+                       << " could not read the data of " << soid
+                       << " back in from its manifest: " << cpp_strerror(r);
+    // not the error itself: a migration that stops with ENOENT reports an
+    // object that the target could not find
+    handle_pool_migration_copy_failure(soid, -EIO, false);
+  }
+}
+
+void PrimaryLogPG::pool_migration_retry_soon()
+{
+  if (pool_migration_retry_scheduled) {
+    return;
+  }
+  pool_migration_retry_scheduled = true;
+  PrimaryLogPGRef pg(this);
+  epoch_t lpr = get_last_peering_reset();
+  std::lock_guard l(osd->recovery_request_lock);
+  osd->recovery_request_timer.add_event_after(
+    1.0,
+    new LambdaContext([pg, lpr](int) {
+      std::scoped_lock locker{*pg};
+      pg->pool_migration_retry_scheduled = false;
+      if (!pg->pg_has_reset_since(lpr)) {
+        pg->queue_recovery();
+      }
+    }));
+}
+
 void PrimaryLogPG::_on_activate_committed(HBHandle *handle)
 {
   // waiters
@@ -14498,6 +14642,7 @@ void PrimaryLogPG::on_change(ObjectStore::Transaction &t)
     release_object_locks(*pool_migration_debug_hold);
     pool_migration_debug_hold.reset();
   }
+  pool_migration_flatten_logged = false;
   // we don't want to cache object_contexts through the interval change
   // NOTE: we actually assert that all currently live references are dead
   // by the time the flush for the next interval completes.
@@ -14602,6 +14747,8 @@ void PrimaryLogPG::_clear_recovery_state()
   }
   pool_migration_clones_in_flight.clear();
   pool_migration_source_delete_pending_lock.clear();
+  // their recovery ops were released with the others
+  pool_migration_promotes.clear();
 
   list<OpRequestRef> blocked_ops;
   for (map<hobject_t, ObjectContextRef>::iterator i = recovering.begin();
@@ -16667,7 +16814,7 @@ void PrimaryLogPG::handle_pool_migration_copy_failure(hobject_t oid, int r, bool
   // when C_Migrate::finish converts completions to -EIO during quiesce
   bool is_retryable = (r == -EBUSY || r == -ERANGE || r == -EOVERFLOW) ||
     (r == -EIO && pool_migration_quiesce_reason != PoolMigrationQuiesceReason::NONE);
-  bool is_fatal = (r == -ENOENT || r == -EPERM) ||
+  bool is_fatal = (r == -ENOENT || r == -EPERM || r == -EOPNOTSUPP) ||
     (r == -EIO && pool_migration_quiesce_reason == PoolMigrationQuiesceReason::NONE);
 
   if (!is_retryable && !is_fatal) {
@@ -17018,6 +17165,11 @@ uint64_t PrimaryLogPG::recover_pool_migration(
         dout(20) << __func__ << " waiting for clones to complete copy before deleting head " << dendl;
       }
       continue;
+    }
+
+    if (obc->obs.oi.has_manifest() &&
+        !pool_migration_flatten_manifest(obc, &ops)) {
+      return ops;
     }
 
     pg_t current_target_pg = get_target_pg_from_hash(soid);
