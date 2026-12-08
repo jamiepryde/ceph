@@ -1233,8 +1233,13 @@ protected:
   hobject_t last_pool_migration_started;
   /// set for 1st object migration after activate
   bool new_pool_migration_interval;
+  /// version of a delete of the watermark object made while
+  /// new_pool_migration_interval was set, which left the watermark on it
+  std::optional<eversion_t> pool_migration_watermark_delete_version;
   /// set while migrating 1st object after activate
   bool new_pool_migration_interval_in_flight;
+  /// read lock held by osd_debug_pool_migration_hold_source_delete
+  std::shared_ptr<ObcLockManager> pool_migration_debug_hold;
 
   /// Reason for quiescing pool migration operations
   enum class PoolMigrationQuiesceReason {
@@ -1280,6 +1285,7 @@ protected:
   }
   std::optional<hobject_t> consider_updating_migration_watermark(
     std::set<hobject_t> &deleted, const eversion_t &version) override;
+  void move_pool_migration_watermark_past_deleted();
 
   int prep_object_replica_pushes(const hobject_t& soid, eversion_t v,
 				 PGBackend::RecoveryHandle *h,

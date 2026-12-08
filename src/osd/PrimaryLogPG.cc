@@ -699,12 +699,6 @@ bool PrimaryLogPG::is_degraded_or_backfilling_object(const hobject_t& soid)
   if (recovery_state.get_pg_log().get_missing().get_items().count(soid))
     return true;
   ceph_assert(!get_acting_recovery_backfill().empty());
-  // Special case - at the start of a new interval, writes to the migration
-  // watermark object are blocked until it can be migrated, so the target pool
-  // cleans up any interrupted migrations from prior intervals before a delete
-  // in the source pool could progress the watermark.
-  if (pool_migration_watermark == soid && new_pool_migration_interval)
-    return true;
   // Object is in the range currently being migrated.
   if (is_pool_migration_in_progress(soid))
     return true;
@@ -14102,6 +14096,18 @@ std::optional<hobject_t> PrimaryLogPG::consider_updating_migration_watermark(
   const eversion_t &version)
 {
   if (deleted.contains(pool_migration_watermark)) {
+    if (new_pool_migration_interval) {
+      // No copy has started in this interval, so the target may still hold
+      // a copy of this object from an interrupted attempt. It removes those
+      // from the watermark up when it grants the next reservation: keep the
+      // watermark here until then, or the stale copy would be left below it.
+      // recover_pool_migration() moves it on.
+      dout(20) << __func__ << " " << pool_migration_watermark
+               << " deleted before the first copy of the interval,"
+               << " keeping the watermark on it" << dendl;
+      pool_migration_watermark_delete_version = version;
+      return {};
+    }
     hobject_t current(pool_migration_watermark);
     // The watermark moves at submit time. Remember where it was until this
     // delete commits on every shard; see do_op().
@@ -14115,6 +14121,30 @@ std::optional<hobject_t> PrimaryLogPG::consider_updating_migration_watermark(
     return current;
   }
   return {};
+}
+
+void PrimaryLogPG::move_pool_migration_watermark_past_deleted()
+{
+  const hobject_t deleted = pool_migration_watermark;
+  const hobject_t next = next_pool_migration(deleted);
+  if (pool_migration_watermark_delete_version) {
+    // Until the delete commits on every shard peering can roll it back, so
+    // do_op must not redirect ops for the object yet, as for a delete that
+    // moves the watermark itself. eval_repop() drops the entry on commit.
+    for (auto i = repop_queue.begin(); !i.end(); ++i) {
+      if ((*i)->v == *pool_migration_watermark_delete_version &&
+          !(*i)->all_committed) {
+        pool_migration_uncommitted_watermarks.emplace((*i)->v, deleted);
+        break;
+      }
+    }
+    pool_migration_watermark_delete_version.reset();
+  }
+  dout(10) << __func__ << " " << deleted << " was deleted, watermark now "
+           << next << dendl;
+  new_pool_migration_interval = false;
+  update_migration_watermark(next);
+  last_pool_migration_started = next;
 }
 
 void PrimaryLogPG::_on_activate_committed(HBHandle *handle)
@@ -14199,6 +14229,7 @@ void PrimaryLogPG::_on_activate_committed(HBHandle *handle)
       ceph_assert(pool_migration_info.begin == pool_migration_watermark);
     }
     new_pool_migration_interval = true;
+    pool_migration_watermark_delete_version.reset();
   } else if (pool.info.has_pg_migrated(info.pgid.pgid)) {
     update_migration_watermark(hobject_t::get_max());
   } else {
@@ -14463,6 +14494,10 @@ void PrimaryLogPG::on_change(ObjectStore::Transaction &t)
   debug_op_order.clear();
   unstable_stats.clear();
 
+  if (pool_migration_debug_hold) {
+    release_object_locks(*pool_migration_debug_hold);
+    pool_migration_debug_hold.reset();
+  }
   // we don't want to cache object_contexts through the interval change
   // NOTE: we actually assert that all currently live references are dead
   // by the time the flush for the next interval completes.
@@ -16244,13 +16279,19 @@ bool PrimaryLogPG::pool_migration_source_delete(hobject_t oid)
     if (reader->try_get_read_lock(oid, obc)) {
       derr << __func__ << " injecting a read of " << oid << " for "
            << hold << "s" << dendl;
+      // on_change() releases it early: a live object context must not
+      // outlast the interval
+      pool_migration_debug_hold = reader;
       PrimaryLogPGRef pg(this);
       std::lock_guard l(osd->recovery_request_lock);
       osd->recovery_request_timer.add_event_after(
         hold,
         new LambdaContext([pg, reader](int) {
           std::scoped_lock locker{*pg};
-          pg->release_object_locks(*reader);
+          if (pg->pool_migration_debug_hold == reader) {
+            pg->release_object_locks(*reader);
+            pg->pool_migration_debug_hold.reset();
+          }
         }));
     }
   }
@@ -16908,6 +16949,29 @@ uint64_t PrimaryLogPG::recover_pool_migration(
     ceph_assert(!soid.is_min());
     ceph_assert(!soid.is_max());
 
+    if (new_pool_migration_interval && soid == pool_migration_watermark) {
+      ObjectContextRef wobc = get_object_context(soid, false);
+      if (!wobc || !wobc->obs.exists) {
+        // Deleted before the first copy of the interval; see
+        // consider_updating_migration_watermark(). Move the watermark past
+        // it once the target has granted a reservation, which removes what
+        // an earlier attempt left there.
+        pg_t target_pg = get_target_pg_from_hash(soid);
+        if (pool_migration_reservations_granted_source &&
+            pool_migration_target_pg == target_pg) {
+          move_pool_migration_watermark_past_deleted();
+          continue;
+        }
+        if (pool_migration_reservations_granted_source) {
+          pool_migration_release_target_reservation();
+        } else if (pool_migration_reservation_tid == 0) {
+          pool_migration_target_pg = target_pg;
+          pool_migration_request_target_reservation();
+        }
+        return ops;
+      }
+    }
+
     int action;
     hobject_t snap_head;
     if (soid.is_snap()) {
@@ -16984,12 +17048,9 @@ uint64_t PrimaryLogPG::recover_pool_migration(
       return ops;
     }
 
-    // Writes to the migration watermark object are blocked at the start of each
-    // new interval. This ensures that any in flight migrations that got disrupted
-    // in the previous epoch can be cleaned up on the target. In particular a
-    // previous interrupted attempt at copying the object to the target pool
-    // followed by a new interval and the object being deleted in the source pool
-    // must not leave the object in the target pool.
+    // The target has removed what interrupted attempts of earlier intervals
+    // left from the watermark up, so a delete of the watermark object may
+    // move the watermark again; see consider_updating_migration_watermark().
     if (new_pool_migration_interval) {
       new_pool_migration_interval = false;
       new_pool_migration_interval_in_flight = true;
