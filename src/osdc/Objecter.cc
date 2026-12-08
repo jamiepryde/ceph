@@ -1223,10 +1223,13 @@ void Objecter::_scan_requests(
     ++lp;
     ldout(cct, 10) << " checking linger op " << op->linger_id << dendl;
     bool unregister, force_resend_writes = cluster_full;
+    // the pool the op was last sent to, which may have dropped it if full
+    const int64_t sent_pool = op->target.target_oloc.pool;
     int r = _recalc_linger_op_target(op, sul);
     if (pool_full_map)
       force_resend_writes = force_resend_writes ||
-	(*pool_full_map)[op->target.base_oloc.pool];
+	(*pool_full_map)[op->target.base_oloc.pool] ||
+	(*pool_full_map)[sent_pool];
     switch (r) {
     case RECALC_OP_TARGET_NO_ACTION:
       if (!skipped_map && !force_resend_writes)
@@ -1263,9 +1266,12 @@ void Objecter::_scan_requests(
     ldout(cct, 10) << " checking op " << op->tid << dendl;
     _prune_snapc(osdmap->get_new_removed_snaps(), op);
     bool force_resend_writes = cluster_full;
+    // also the pool the op was last sent to (_calc_target() is about to
+    // change target_oloc), which may have dropped it if full
     if (pool_full_map)
       force_resend_writes = force_resend_writes ||
-	(*pool_full_map)[op->target.base_oloc.pool];
+	(*pool_full_map)[op->target.base_oloc.pool] ||
+	(*pool_full_map)[op->target.target_oloc.pool];
     int r = _calc_target(&op->target, op->snapid);
     switch (r) {
     case RECALC_OP_TARGET_NO_ACTION:
@@ -3120,9 +3126,13 @@ bool Objecter::target_should_be_paused(op_target_t *t)
   bool pauserd = osdmap->test_flag(CEPH_OSDMAP_PAUSERD);
   bool pausewr = osdmap->test_flag(CEPH_OSDMAP_PAUSEWR);
   // Not only writes: an RWORDERED read must wait behind the writes that a
-  // full pool pauses.
+  // full pool pauses. The OSD drops a write to the pool its PG is in when
+  // that pool is full, and pool migration or a cache tier can send the op
+  // to another pool than its base pool, so check that pool too.
   bool pausefull = t->respects_full() &&
-    (_osdmap_full_flag() || _osdmap_pool_full(*pi));
+    (_osdmap_full_flag() || _osdmap_pool_full(*pi) ||
+     (t->target_oloc.pool != t->base_oloc.pool &&
+      _osdmap_pool_full(t->target_oloc.pool)));
 
   return (t->flags & CEPH_OSD_FLAG_READ && pauserd) ||
     (t->flags & CEPH_OSD_FLAG_WRITE && pausewr) ||
