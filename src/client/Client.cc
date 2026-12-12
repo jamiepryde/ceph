@@ -16116,9 +16116,11 @@ size_t Client::_vxattrcb_layout(Inode *in, char *val, size_t size)
       (unsigned long long)in->layout.stripe_count,
       (unsigned long long)in->layout.object_size);
   objecter->with_osdmap([&](const OSDMap& o) {
+      // the name of the pool the data is in now: after a pool migration the
+      // layout keeps the source stub's id
       if (o.have_pg_pool(in->layout.pool_id))
 	r += snprintf(val + r, size - r, "%s",
-		      o.get_pool_name(in->layout.pool_id).c_str());
+		      o.get_pool_name(o.get_pool_migration_tip(in->layout.pool_id)).c_str());
       else
 	r += snprintf(val + r, size - r, "%" PRIu64,
 		      (uint64_t)in->layout.pool_id);
@@ -16146,7 +16148,7 @@ size_t Client::_vxattrcb_layout_pool(Inode *in, char *val, size_t size)
   objecter->with_osdmap([&](const OSDMap& o) {
       if (o.have_pg_pool(in->layout.pool_id))
 	r = snprintf(val, size, "%s", o.get_pool_name(
-		       in->layout.pool_id).c_str());
+		       o.get_pool_migration_tip(in->layout.pool_id)).c_str());
       else
 	r = snprintf(val, size, "%" PRIu64, (uint64_t)in->layout.pool_id);
     });
@@ -18573,7 +18575,9 @@ string Client::get_pool_name(int64_t pool)
   std::scoped_lock lock(client_lock);
 
   return objecter->with_osdmap([pool](const OSDMap& o) {
-      return o.have_pg_pool(pool) ? o.get_pool_name(pool) : string();
+      // a pool migration source stub is known by its target's name
+      return o.have_pg_pool(pool) ?
+        o.get_pool_name(o.get_pool_migration_tip(pool)) : string();
     });
 }
 
@@ -18586,7 +18590,9 @@ int Client::get_pool_replication(int64_t pool)
   std::scoped_lock lock(client_lock);
 
   return objecter->with_osdmap([pool](const OSDMap& o) {
-      return o.have_pg_pool(pool) ? o.get_pg_pool(pool)->get_size() : -ENOENT;
+      // the replication of the pool the data is in now
+      return o.have_pg_pool(pool) ?
+        o.get_pg_pool(o.get_pool_migration_tip(pool))->get_size() : -ENOENT;
     });
 }
 
@@ -18608,7 +18614,8 @@ int Client::get_file_extent_osds(int fd, loff_t off, loff_t *len, vector<int>& o
   ceph_assert(extents.size() == 1);
 
   objecter->with_osdmap([&](const OSDMap& o) {
-      pg_t pg = o.object_locator_to_pg(extents[0].oid, extents[0].oloc);
+      // after a pool migration the layout's pool is the source stub
+      pg_t pg = o.object_locator_to_current_pg(extents[0].oid, extents[0].oloc);
       o.pg_to_acting_osds(pg, osds);
     });
 
@@ -18674,7 +18681,8 @@ int Client::get_file_stripe_address(int fd, loff_t offset,
 
   // now we have the object and its 'layout'
   return objecter->with_osdmap([&](const OSDMap& o) {
-      pg_t pg = o.object_locator_to_pg(extents[0].oid, extents[0].oloc);
+      // after a pool migration the layout's pool is the source stub
+      pg_t pg = o.object_locator_to_current_pg(extents[0].oid, extents[0].oloc);
       vector<int> osds;
       o.pg_to_acting_osds(pg, osds);
       if (osds.empty())
