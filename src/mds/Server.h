@@ -289,7 +289,7 @@ public:
   void handle_client_fsync(const MDRequestRef& mdr);
   
   // check layout
-  bool is_valid_layout(file_layout_t *layout);
+  bool is_valid_layout(file_layout_t *layout, const OSDMap *osdmap = nullptr);
 
   bool can_handle_charmap(const MDRequestRef& mdr, CDentry* dn);
 

@@ -2797,7 +2797,10 @@ void Server::handle_osd_map()
    * rather than "does the flag apply to us?" */
   mds->objecter->with_osdmap([this](const OSDMap& o) {
       auto pi = o.get_pg_pool(mds->get_metadata_pool());
-      is_full = pi && pi->has_flag(pg_pool_t::FLAG_FULL);
+      // a migrated metadata pool's data is in the migration target
+      auto ti = o.get_pg_pool(o.get_pool_migration_tip(mds->get_metadata_pool()));
+      is_full = (pi && pi->has_flag(pg_pool_t::FLAG_FULL)) ||
+                (ti && ti->has_flag(pg_pool_t::FLAG_FULL));
       dout(7) << __func__ << ": full = " << is_full << " epoch = "
 	      << o.get_epoch() << dendl;
     });
@@ -4917,15 +4920,32 @@ public:
   }
 };
 
-bool Server::is_valid_layout(file_layout_t *layout)
+bool Server::is_valid_layout(file_layout_t *layout, const OSDMap *osdmap)
 {
   if (!layout->is_valid()) {
     dout(10) << " invalid initial file layout" << dendl;
     return false;
   }
   if (!mds->mdsmap->is_data_pool(layout->pool_id)) {
-    dout(10) << " invalid data pool " << layout->pool_id << dendl;
-    return false;
+    // After a pool migration the pool's name, which a client sets a layout
+    // by, gives the migration target's id, while the MDSMap keeps the id the
+    // pool had when it was added. Store the MDSMap's id of the chain.
+    auto find = [&](const OSDMap& o) -> int64_t {
+      for (auto id : mds->mdsmap->get_data_pools()) {
+        if (o.is_same_pool_migration_chain(id, layout->pool_id)) {
+          return id;
+        }
+      }
+      return -1;
+    };
+    int64_t id = osdmap ? find(*osdmap) : mds->objecter->with_osdmap(find);
+    if (id < 0) {
+      dout(10) << " invalid data pool " << layout->pool_id << dendl;
+      return false;
+    }
+    dout(10) << " data pool " << layout->pool_id << " is data pool " << id
+             << " of its pool migration chain" << dendl;
+    layout->pool_id = id;
   }
 
   return true;
@@ -6278,7 +6298,7 @@ int Server::parse_layout_vxattr(string name, string value, const OSDMap& osdmap,
     return r;
   }
   
-  if (!is_valid_layout(layout)) {
+  if (!is_valid_layout(layout, &osdmap)) {
      return -EINVAL;
   }
   
@@ -7577,7 +7597,9 @@ void Server::handle_client_getvxattr(const MDRequestRef& mdr)
       mds->objecter->with_osdmap([lxi, &css](const OSDMap& o) {
 	  *css << "\"";
           if (o.have_pg_pool(lxi.layout.pool_id)) {
-	    *css << o.get_pool_name(lxi.layout.pool_id);
+	    // the name of the pool the data is in now (after a pool migration
+	    // the layout keeps the source stub's id)
+	    *css << o.get_pool_name(o.get_pool_migration_tip(lxi.layout.pool_id));
 	  }
 	  *css << "\"";
 	});
@@ -7591,7 +7613,7 @@ void Server::handle_client_getvxattr(const MDRequestRef& mdr)
       const auto lxi = get_inherited_layout(cur);
       mds->objecter->with_osdmap([lxi, &css](const OSDMap& o) {
 	  if (o.have_pg_pool(lxi.layout.pool_id)) {
-	  *css << o.get_pool_name(lxi.layout.pool_id);
+	  *css << o.get_pool_name(o.get_pool_migration_tip(lxi.layout.pool_id));
 	  }
 	  });
     } else if ((xattr_name == "ceph.dir.layout.pool_id"sv) ||
