@@ -274,6 +274,14 @@ int DataScan::main(const std::vector<const char*> &args)
 
   bool autodetect_data_pools = false;
 
+  // true if two pool ids are one pool or pools of one pool migration chain
+  auto same_pool_chain = [this](int64_t a, int64_t b) {
+    int64_t ra, rb;
+    return a >= 0 && b >= 0 &&
+      (a == b || (rados.pool_get_migration_root(a, &ra) == 0 &&
+                  rados.pool_get_migration_root(b, &rb) == 0 && ra == rb));
+  };
+
   // Initialize data_io for those commands that need it
   if (command == "scan_inodes" ||
       command == "scan_extents" ||
@@ -291,7 +299,9 @@ int DataScan::main(const std::vector<const char*> &args)
     if (data_pool_name.empty()) {
       autodetect_data_pools = true;
       data_pool_name = pool_name;
-    } else if (data_pool_name != pool_name) {
+    } else if (data_pool_name != pool_name &&
+               !same_pool_chain(rados.pool_lookup(data_pool_name.c_str()),
+                                data_pool_id)) {
       std::cerr << "Warning: pool '" << data_pool_name << "' is not the "
         "main CephFS data pool!" << std::endl;
       if (!force_pool) {
@@ -310,8 +320,10 @@ int DataScan::main(const std::vector<const char*> &args)
     dout(4) << "data pool '" << data_pool_name << "' has ID " << data_pool_id
 	    << dendl;
 
+    // by id: after a pool migration the name gives the migration target's
+    // id, and the layouts and the MDSMap keep the id from before it
     dout(4) << "opening data pool '" << data_pool_name << "'" << dendl;
-    r = rados.ioctx_create(data_pool_name.c_str(), data_io);
+    r = rados.ioctx_create2(data_pool_id, data_io);
     if (r != 0) {
       return r;
     }
@@ -340,12 +352,20 @@ int DataScan::main(const std::vector<const char*> &args)
 
     for (auto &data_pool_name: extra_data_pool_names) {
       int64_t pool_id = rados.pool_lookup(data_pool_name.c_str());
-      if (data_pool_id < 0) {
+      if (pool_id < 0) {
 	std::cerr << "Data pool '" << data_pool_name << "' not found!" << std::endl;
 	return -ENOENT;
       } else {
 	dout(4) << "data pool '" << data_pool_name << "' has ID " << pool_id
 		<< dendl;
+      }
+      // the MDSMap's id of the pool, which may be another pool of its
+      // migration chain
+      for (auto id : fs.get_mds_map().get_data_pools()) {
+        if (same_pool_chain(id, pool_id)) {
+          pool_id = id;
+          break;
+        }
       }
 
       if (!fs.get_mds_map().is_data_pool(pool_id)) {
@@ -359,7 +379,7 @@ int DataScan::main(const std::vector<const char*> &args)
 
       dout(4) << "opening data pool '" << data_pool_name << "'" << dendl;
       extra_data_ios.push_back({});
-      r = rados.ioctx_create(data_pool_name.c_str(), extra_data_ios.back());
+      r = rados.ioctx_create2(pool_id, extra_data_ios.back());
       if (r != 0) {
 	return r;
       }
