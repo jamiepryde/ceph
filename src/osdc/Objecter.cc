@@ -3148,7 +3148,11 @@ bool Objecter::osdmap_pool_full(const int64_t pool_id) const
     return true;
   }
 
-  return _osdmap_pool_full(pool_id);
+  // An id stored before a pool migration (a file layout, say) is a source
+  // stub's: the data now goes to the migration target, so it counts too.
+  const int64_t tip = osdmap->get_pool_migration_tip(pool_id);
+  return _osdmap_pool_full(pool_id) ||
+    (tip != pool_id && _osdmap_pool_full(tip));
 }
 
 bool Objecter::_osdmap_pool_full(const int64_t pool_id) const
